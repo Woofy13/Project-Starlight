@@ -1,6 +1,6 @@
-import os, asyncio, logging, threading
+import os, asyncio, logging, threading, json, hashlib
 from datetime import datetime, timezone, timedelta
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import asyncpg
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -15,6 +15,12 @@ SGT = timezone(timedelta(hours=8))
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
 DATABASE_URL = os.environ["DATABASE_URL"].strip()
+
+PORT = int(os.environ.get("PORT", "10000"))
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(TOKEN.encode()).hexdigest()[:40]
+WEBHOOK_PATH = "/tg/" + WEBHOOK_SECRET
+BASE_URL = (os.environ.get("RENDER_EXTERNAL_URL") or "https://project-starlight.onrender.com").rstrip("/")
+WEBHOOK_URL = BASE_URL + WEBHOOK_PATH
 
 SERVERS = {
     "mio": "Mio",
@@ -293,25 +299,72 @@ async def callback_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 break
 
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def _ok(self):
-        self.send_response(200)
+class WebhookHandler(BaseHTTPRequestHandler):
+    application = None
+    loop = None
+    ready = False
+    webhook_path = "/"
+    secret = ""
+
+    def _send(self, code, body=b"ok"):
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(b"ok")
-    do_GET = _ok
-    do_HEAD = _ok
-    do_POST = _ok
-    do_PUT = _ok
-    do_DELETE = _ok
-    do_OPTIONS = _ok
-    do_PATCH = _ok
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._send(200)
+
+    do_HEAD = do_GET
+    do_PUT = do_GET
+    do_DELETE = do_GET
+    do_OPTIONS = do_GET
+    do_PATCH = do_GET
+
+    def do_POST(self):
+        if self.path.split("?", 1)[0] != self.webhook_path:
+            self._send(404)
+            return
+        if self.secret and self.headers.get("X-Telegram-Bot-Api-Secret-Token") != self.secret:
+            self._send(403)
+            return
+        if not self.ready:
+            self._send(503)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            update = Update.de_json(json.loads(raw), self.application.bot)
+        except Exception:
+            log.exception("Malformed webhook update")
+            self._send(200)
+            return
+        if update is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.application.update_queue.put(update), self.loop
+                )
+            except Exception:
+                log.exception("Failed to enqueue update")
+                self._send(503)
+                return
+        self._send(200)
+
     def log_message(self, *a):
         pass
 
 
-def run_health_server():
-    port = int(os.environ.get("PORT", "10000"))
-    HTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
+def start_http_server(app, loop):
+    WebhookHandler.application = app
+    WebhookHandler.loop = loop
+    WebhookHandler.webhook_path = WEBHOOK_PATH
+    WebhookHandler.secret = WEBHOOK_SECRET
+    WebhookHandler.ready = False
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), WebhookHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 
 
 async def reset_all_servers(pool):
@@ -337,26 +390,50 @@ async def post_init(app: Application):
     pool = await get_pool()
     app.bot_data["pool"] = pool
     await seed(pool)
-    await send_or_update_board(app, pool)
+    try:
+        await send_or_update_board(app, pool)
+    except Exception:
+        log.exception("Initial board render failed; will retry on next click")
     asyncio.create_task(daily_reset_loop(app, pool))
 
 
 def main():
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .build()
-    )
+    app = Application.builder().token(TOKEN).updater(None).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("status", cmd_start))
     app.add_handler(CallbackQueryHandler(callback_toggle, pattern="^toggle:"))
 
-    log.info("Starting polling...")
-    app.run_polling(allowed_updates=["message", "callback_query"])
+    loop = asyncio.get_event_loop()
+    server = start_http_server(app, loop)
+    log.info("Listening on port %s, webhook target %s", PORT, WEBHOOK_URL)
+
+    async def run():
+        await app.initialize()
+        await post_init(app)
+        await app.start()
+        WebhookHandler.ready = True
+        await app.bot.set_webhook(
+            url=WEBHOOK_URL,
+            secret_token=WEBHOOK_SECRET,
+            allowed_updates=["message", "callback_query"],
+            drop_pending_updates=False,
+        )
+        log.info("Webhook registered; bot is live")
+        await asyncio.Event().wait()
+
+    try:
+        loop.run_until_complete(run())
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Stopping")
+    finally:
+        server.shutdown()
+        try:
+            loop.run_until_complete(app.stop())
+            loop.run_until_complete(app.shutdown())
+        except Exception:
+            log.exception("Error during shutdown")
 
 
 if __name__ == "__main__":
-    threading.Thread(target=run_health_server, daemon=True).start()
     asyncio.set_event_loop(asyncio.new_event_loop())
     main()
